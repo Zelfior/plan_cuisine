@@ -9,6 +9,11 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from .model import (
+    G1,
+    G2,
+    L1,
+    L2,
+    Planche,
     PlancheBlanc,
     PlancheFond,
     PlanchePlan,
@@ -21,6 +26,8 @@ from .meubles.gauche_haut import inventaire_gauche_haut
 from .meubles.plan_de_travail import inventaire_plan_de_travail
 
 KERF_MM = 5.0
+PRIX_PLACAGE_CHANT_M = 4.43
+PRIX_DECOUPE_M = 3.88
 RACINE = Path(__file__).resolve().parent.parent
 SORTIE = RACINE / "decoupes"
 EPSILON = 1e-6
@@ -47,6 +54,7 @@ class Piece:
     longueur: float
     largeur: float
     nom: str
+    chant_mm: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -64,6 +72,28 @@ class Placement:
     y: float
     w: float
     h: float
+
+
+@dataclass(frozen=True)
+class Couts:
+    panneaux: float
+    chant_m: float
+    placage: float
+    decoupe_m: float
+    decoupe: float
+
+    @property
+    def total(self) -> float:
+        return round(self.panneaux + self.placage + self.decoupe, 2)
+
+
+@dataclass(frozen=True)
+class Segment:
+    orientation: str
+    fixe: float
+    debut: float
+    fin: float
+    cote: str
 
 
 class Board:
@@ -166,6 +196,13 @@ class Board:
         return conserves
 
 
+def longueur_chant_mm(planche: Planche) -> float:
+    return sum(
+        planche.longueur if direction in (L1, L2) else planche.largeur
+        for direction in planche.champ
+    )
+
+
 def collecter_pieces() -> dict[str, list[Piece]]:
     inventaires = (
         inventaire_gauche_bas,
@@ -185,6 +222,7 @@ def collecter_pieces() -> dict[str, list[Piece]]:
                             float(planche.longueur),
                             float(planche.largeur),
                             f"{meuble.nom} · {planche.nom}",
+                            chant_mm=longueur_chant_mm(planche),
                         )
                     )
                     identifiant += 1
@@ -316,25 +354,91 @@ def surface(planches: list[Board]) -> float:
     return sum(p.w * p.h for planche in planches for p in planche.placed) / 1_000_000
 
 
+def segments_internes(planche: Board, largeur: float, hauteur: float) -> list[Segment]:
+    segments = []
+    for placement in planche.placed:
+        x, y, w, h = placement.x, placement.y, placement.w, placement.h
+        if x > EPSILON:
+            segments.append(Segment("V", x, y, y + h, "gauche"))
+        if x + w < largeur - EPSILON:
+            segments.append(Segment("V", x + w, y, y + h, "droite"))
+        if y > EPSILON:
+            segments.append(Segment("H", y, x, x + w, "haut"))
+        if y + h < hauteur - EPSILON:
+            segments.append(Segment("H", y + h, x, x + w, "bas"))
+    return segments
+
+
+def chevauchement_coupe_partagee(a: Segment, b: Segment) -> float:
+    if a.orientation != b.orientation:
+        return 0.0
+    if a.orientation == "V":
+        face_a = a.cote == "droite" and b.cote == "gauche"
+        face_b = b.cote == "droite" and a.cote == "gauche"
+    else:
+        face_a = a.cote == "bas" and b.cote == "haut"
+        face_b = b.cote == "bas" and a.cote == "haut"
+    if face_a:
+        distance = b.fixe - a.fixe
+    elif face_b:
+        distance = a.fixe - b.fixe
+    else:
+        return 0.0
+    if abs(distance - KERF_MM) > EPSILON:
+        return 0.0
+    return max(0.0, min(a.fin, b.fin) - max(a.debut, b.debut))
+
+
+def longueur_decoupe_mm(planches: list[Board], largeur: float, hauteur: float) -> float:
+    total = 0.0
+    for planche in planches:
+        segments = segments_internes(planche, largeur, hauteur)
+        total += sum(segment.fin - segment.debut for segment in segments)
+        for index, a in enumerate(segments):
+            for b in segments[index + 1:]:
+                total -= chevauchement_coupe_partagee(a, b)
+    if total < -EPSILON:
+        raise ValueError("Longueur de découpe négative")
+    return max(0.0, total)
+
+
+def calculer_couts(
+    planches: list[Board],
+    pieces: list[Piece],
+    largeur: float,
+    hauteur: float,
+    prix_m2: float,
+) -> Couts:
+    panneaux = len(planches) * largeur * hauteur / 1_000_000 * prix_m2
+    chant_m = sum(piece.chant_mm for piece in pieces) / 1000
+    decoupe_m = longueur_decoupe_mm(planches, largeur, hauteur) / 1000
+    return Couts(
+        panneaux=round(panneaux, 2),
+        chant_m=chant_m,
+        placage=round(chant_m * PRIX_PLACAGE_CHANT_M, 2),
+        decoupe_m=decoupe_m,
+        decoupe=round(decoupe_m * PRIX_DECOUPE_M, 2),
+    )
+
+
 def generer_svg(
     nom: str,
     planches: list[Board],
     largeur: float,
     hauteur: float,
-    prix_m2: float,
     couleur: str,
-) -> tuple[str, float, float]:
+    couts: Couts,
+) -> tuple[str, float]:
     nombre = len(planches)
     colonnes = min(3, nombre)
     lignes = ceil(nombre / colonnes)
     surface_brute = largeur * hauteur / 1_000_000
     surface_utile = surface(planches)
     remplissage = surface_utile / (nombre * surface_brute) * 100
-    cout = nombre * surface_brute * prix_m2
 
     écart = 220
     hauteur_label = 160
-    hauteur_titre = 220
+    hauteur_titre = 300
     largeur_cellule = largeur
     hauteur_cellule = hauteur + hauteur_label
     largeur_total = colonnes * largeur_cellule + (colonnes + 1) * écart
@@ -351,7 +455,10 @@ def generer_svg(
         f'{fmt(largeur)}×{fmt(hauteur)} mm — trait de scie {fmt(KERF_MM)} mm</text>',
         f'<text x="{fmt(largeur_total / 2)}" y="170" font-size="56" text-anchor="middle" '
         f'font-family="sans-serif" fill="#444">{accord(nombre, "planche", "planches")} '
-        f'— remplissage {remplissage:.1f}% — coût {cout:.2f} €</text>',
+        f'— remplissage {remplissage:.1f}%</text>',
+        f'<text x="{fmt(largeur_total / 2)}" y="245" font-size="40" text-anchor="middle" '
+        f'font-family="sans-serif" font-weight="bold" fill="#212121">Total panneaux + '
+        f'placage + découpe : {couts.total:.2f} €</text>',
     ]
 
     for index, planche in enumerate(planches):
@@ -398,7 +505,7 @@ def generer_svg(
         parties.append("</g>")
 
     parties.append("</svg>")
-    return "".join(parties), remplissage, cout
+    return "".join(parties), remplissage
 
 
 def generer_readme(resultats: list[dict]) -> str:
@@ -406,6 +513,13 @@ def generer_readme(resultats: list[dict]) -> str:
         "# Plans de découpe optimisés",
         "",
         f"Trait de scie : **{fmt(KERF_MM)} mm**. Rotation des pièces autorisée.",
+        f"Placage de chant : **{PRIX_PLACAGE_CHANT_M:.2f} €/m**. "
+        f"Découpe : **{PRIX_DECOUPE_M:.2f} €/m**.",
+        "",
+        "La longueur de découpe correspond aux segments internes des pièces. "
+        "Les coupes partagées par deux pièces séparées par le trait de scie ne sont "
+        "comptées qu’une fois et les bords déjà finis du brut sont exclus. "
+        "Les déplacements à vide et les coupes d’accès dans les chutes ne sont pas comptés.",
         "",
         "Depuis la racine du dépôt, régénérez les fichiers avec :",
         "",
@@ -417,7 +531,7 @@ def generer_readme(resultats: list[dict]) -> str:
         "La borne surfacique est un minimum théorique ; elle ne garantit pas que "
         "toutes les pièces puissent être imbriquées sans chute.",
         "",
-        "| Matériau | Planche brute (mm) | Pièces | Borne surfacique | Planches | Remplissage | Coût |",
+        "| Matériau | Planche brute (mm) | Pièces | Borne surfacique | Planches | Remplissage | Coût panneaux |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for resultat in resultats:
@@ -431,8 +545,41 @@ def generer_readme(resultats: list[dict]) -> str:
             lignes.append(
                 f"| {resultat['nom']} | {brut} | {resultat['pieces']} | "
                 f"{resultat['borne']} | {len(resultat['planches'])} | "
-                f"{resultat['remplissage']:.1f}% | {resultat['cout']:.2f} € |"
+                f"{resultat['remplissage']:.1f}% | {resultat['couts'].panneaux:.2f} € |"
             )
+
+    lignes.extend([
+        "",
+        "## Coûts détaillés",
+        "",
+        "| Matériau | Chant (m) | Placage | Découpe (m) | Découpe | Total |",
+        "|---|---:|---:|---:|---:|---:|",
+    ])
+    for resultat in resultats:
+        couts = resultat.get("couts")
+        if couts is None:
+            lignes.append(f"| {resultat['nom']} | — | — | — | — | — |")
+        else:
+            lignes.append(
+                f"| {resultat['nom']} | {couts.chant_m:.3f} | {couts.placage:.2f} € | "
+                f"{couts.decoupe_m:.3f} | {couts.decoupe:.2f} € | {couts.total:.2f} € |"
+            )
+    total_supplements = sum(
+        resultat["couts"].placage + resultat["couts"].decoupe
+        for resultat in resultats
+        if resultat.get("couts") is not None
+    )
+    total_general = sum(
+        resultat["couts"].total
+        for resultat in resultats
+        if resultat.get("couts") is not None
+    )
+    lignes.extend([
+        "",
+        f"**Total placage + découpe : {total_supplements:.2f} €.**",
+        "",
+        f"**Total général : {total_general:.2f} €** (hors matériaux bloqués).",
+    ])
 
     for resultat in resultats:
         lignes.extend(["", f"## {resultat['nom']}", ""])
@@ -451,13 +598,23 @@ def generer_readme(resultats: list[dict]) -> str:
             f"![Plan de découpe {resultat['nom']}]({resultat['nom']}.svg)"
         )
         lignes.append("")
+        couts = resultat["couts"]
+        lignes.append(
+            f"- Coûts : panneaux {couts.panneaux:.2f} € ; "
+            f"placage {couts.placage:.2f} € ({couts.chant_m:.3f} m) ; "
+            f"découpe {couts.decoupe:.2f} € ({couts.decoupe_m:.3f} m)."
+        )
         surface_brute = resultat["brut"][0] * resultat["brut"][1] / 1_000_000
         for index, planche in enumerate(resultat["planches"], start=1):
             surface_planche = sum(p.w * p.h for p in planche.placed) / 1_000_000
+            decoupe_m = longueur_decoupe_mm(
+                [planche], resultat["brut"][0], resultat["brut"][1]
+            ) / 1000
             lignes.append(
                 f"- Planche {index} : "
                 f"{accord(len(planche.placed), 'pièce', 'pièces')}, "
-                f"{surface_planche / surface_brute * 100:.1f}% remplie."
+                f"{surface_planche / surface_brute * 100:.1f}% remplie, "
+                f"{decoupe_m:.3f} m de coupe."
             )
     lignes.append("")
     return "\n".join(lignes)
@@ -499,14 +656,17 @@ def main() -> None:
             )
         else:
             valider(planches, pieces, largeur, hauteur)
-            svg, remplissage, cout = generer_svg(
-                nom, planches, largeur, hauteur, classe.prix_m2, couleur
+            couts = calculer_couts(
+                planches, pieces, largeur, hauteur, classe.prix_m2
+            )
+            svg, remplissage = generer_svg(
+                nom, planches, largeur, hauteur, couleur, couts
             )
             (SORTIE / f"{nom}.svg").write_text(svg, encoding="utf-8")
-            resultat.update(planches=planches, remplissage=remplissage, cout=cout)
+            resultat.update(planches=planches, remplissage=remplissage, couts=couts)
             print(
                 f"{nom}: {accord(len(planches), 'planche', 'planches')}, borne {borne}, "
-                f"remplissage {remplissage:.1f}%"
+                f"remplissage {remplissage:.1f}%, total {couts.total:.2f} €"
             )
         resultats.append(resultat)
 
