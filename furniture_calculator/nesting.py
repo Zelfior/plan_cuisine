@@ -8,7 +8,24 @@ from math import ceil
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from .devis import (
+    ARTICLES_DEVIS,
+    ARTICLES_PAR_MATERIAU,
+    CATEGORIES,
+    TOTAL_HT_DEVIS,
+    TOTAL_TTC_DEVIS,
+    TOTAL_TVA_DEVIS,
+    ZERO,
+    ArticleDevis,
+    euros,
+    generer_markdown as generer_devis_markdown,
+)
 from .model import (
+    G1,
+    G2,
+    L1,
+    L2,
+    Planche,
     PlancheBlanc,
     PlancheFond,
     PlanchePlan,
@@ -47,6 +64,7 @@ class Piece:
     longueur: float
     largeur: float
     nom: str
+    chant_mm: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -64,6 +82,15 @@ class Placement:
     y: float
     w: float
     h: float
+
+
+@dataclass(frozen=True)
+class Segment:
+    orientation: str
+    fixe: float
+    debut: float
+    fin: float
+    cote: str
 
 
 class Board:
@@ -166,6 +193,13 @@ class Board:
         return conserves
 
 
+def longueur_chant_mm(planche: Planche) -> float:
+    return sum(
+        planche.longueur if direction in (L1, L2) else planche.largeur
+        for direction in planche.champ
+    )
+
+
 def collecter_pieces() -> dict[str, list[Piece]]:
     inventaires = (
         inventaire_gauche_bas,
@@ -185,6 +219,7 @@ def collecter_pieces() -> dict[str, list[Piece]]:
                             float(planche.longueur),
                             float(planche.largeur),
                             f"{meuble.nom} · {planche.nom}",
+                            chant_mm=longueur_chant_mm(planche),
                         )
                     )
                     identifiant += 1
@@ -316,25 +351,72 @@ def surface(planches: list[Board]) -> float:
     return sum(p.w * p.h for planche in planches for p in planche.placed) / 1_000_000
 
 
+def segments_internes(planche: Board, largeur: float, hauteur: float) -> list[Segment]:
+    segments = []
+    for placement in planche.placed:
+        x, y, w, h = placement.x, placement.y, placement.w, placement.h
+        if x > EPSILON:
+            segments.append(Segment("V", x, y, y + h, "gauche"))
+        if x + w < largeur - EPSILON:
+            segments.append(Segment("V", x + w, y, y + h, "droite"))
+        if y > EPSILON:
+            segments.append(Segment("H", y, x, x + w, "haut"))
+        if y + h < hauteur - EPSILON:
+            segments.append(Segment("H", y + h, x, x + w, "bas"))
+    return segments
+
+
+def chevauchement_coupe_partagee(a: Segment, b: Segment) -> float:
+    if a.orientation != b.orientation:
+        return 0.0
+    if a.orientation == "V":
+        face_a = a.cote == "droite" and b.cote == "gauche"
+        face_b = b.cote == "droite" and a.cote == "gauche"
+    else:
+        face_a = a.cote == "bas" and b.cote == "haut"
+        face_b = b.cote == "bas" and a.cote == "haut"
+    if face_a:
+        distance = b.fixe - a.fixe
+    elif face_b:
+        distance = a.fixe - b.fixe
+    else:
+        return 0.0
+    if abs(distance - KERF_MM) > EPSILON:
+        return 0.0
+    return max(0.0, min(a.fin, b.fin) - max(a.debut, b.debut))
+
+
+def longueur_decoupe_mm(planches: list[Board], largeur: float, hauteur: float) -> float:
+    total = 0.0
+    for planche in planches:
+        segments = segments_internes(planche, largeur, hauteur)
+        total += sum(segment.fin - segment.debut for segment in segments)
+        for index, a in enumerate(segments):
+            for b in segments[index + 1:]:
+                total -= chevauchement_coupe_partagee(a, b)
+    if total < -EPSILON:
+        raise ValueError("Longueur de découpe négative")
+    return max(0.0, total)
+
+
 def generer_svg(
     nom: str,
     planches: list[Board],
     largeur: float,
     hauteur: float,
-    prix_m2: float,
     couleur: str,
-) -> tuple[str, float, float]:
+    article: ArticleDevis,
+) -> tuple[str, float]:
     nombre = len(planches)
     colonnes = min(3, nombre)
     lignes = ceil(nombre / colonnes)
     surface_brute = largeur * hauteur / 1_000_000
     surface_utile = surface(planches)
     remplissage = surface_utile / (nombre * surface_brute) * 100
-    cout = nombre * surface_brute * prix_m2
 
     écart = 220
     hauteur_label = 160
-    hauteur_titre = 220
+    hauteur_titre = 300 if nombre == article.plaques else 350
     largeur_cellule = largeur
     hauteur_cellule = hauteur + hauteur_label
     largeur_total = colonnes * largeur_cellule + (colonnes + 1) * écart
@@ -351,8 +433,18 @@ def generer_svg(
         f'{fmt(largeur)}×{fmt(hauteur)} mm — trait de scie {fmt(KERF_MM)} mm</text>',
         f'<text x="{fmt(largeur_total / 2)}" y="170" font-size="56" text-anchor="middle" '
         f'font-family="sans-serif" fill="#444">{accord(nombre, "planche", "planches")} '
-        f'— remplissage {remplissage:.1f}% — coût {cout:.2f} €</text>',
+        f'— remplissage {remplissage:.1f}%</text>',
+        f'<text x="{fmt(largeur_total / 2)}" y="245" font-size="40" text-anchor="middle" '
+        f'font-family="sans-serif" font-weight="bold" fill="#212121">Devis TTC : '
+        f'{euros(article.total_ttc)} € — '
+        f'{accord(article.plaques, "plaque facturée", "plaques facturées")}</text>',
     ]
+    if nombre != article.plaques:
+        parties.append(
+            f'<text x="{fmt(largeur_total / 2)}" y="305" font-size="34" text-anchor="middle" '
+            f'font-family="sans-serif" font-weight="bold" fill="#B71C1C">'
+            f'Attention : nesting {nombre} plaques / devis {article.plaques}</text>'
+        )
 
     for index, planche in enumerate(planches):
         ligne, colonne = divmod(index, colonnes)
@@ -398,14 +490,22 @@ def generer_svg(
         parties.append("</g>")
 
     parties.append("</svg>")
-    return "".join(parties), remplissage, cout
+    return "".join(parties), remplissage
 
 
 def generer_readme(resultats: list[dict]) -> str:
     lignes = [
-        "# Plans de découpe optimisés",
+        "# Plans de découpe et devis aligné",
         "",
-        f"Trait de scie : **{fmt(KERF_MM)} mm**. Rotation des pièces autorisée.",
+        f"Source de facturation : devis Dispano n° 2037091955. "
+        f"Total **{euros(TOTAL_TTC_DEVIS)} € TTC**, soit {euros(TOTAL_HT_DEVIS)} € HT "
+        f"+ {euros(TOTAL_TVA_DEVIS)} € de TVA.",
+        "",
+        "Les montants facturés reprennent le devis. Le nesting sert à visualiser les "
+        "dispositions et à comparer les longueurs théoriques ; les longueurs de coupe "
+        "et de placage facturées sont celles du devis, pas les périmètres des pièces.",
+        "",
+        "[Détail ligne à ligne du devis](devis.md)",
         "",
         "Depuis la racine du dépôt, régénérez les fichiers avec :",
         "",
@@ -413,53 +513,112 @@ def generer_readme(resultats: list[dict]) -> str:
         "python3 -m furniture_calculator.nesting",
         "```",
         "",
-        "L’algorithme MaxRects compare 48 combinaisons de tri et de placement. "
-        "La borne surfacique est un minimum théorique ; elle ne garantit pas que "
-        "toutes les pièces puissent être imbriquées sans chute.",
+        "## Coûts du devis",
         "",
-        "| Matériau | Planche brute (mm) | Pièces | Borne surfacique | Planches | Remplissage | Coût |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| Matériau | Panneaux TTC | Découpe TTC | Rouleaux TTC | Placage TTC | Autres TTC | Ajustement | Total TTC |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
+    for article in ARTICLES_DEVIS:
+        categories = " | ".join(
+            f"{euros(article.total_categorie_ttc(categorie))} €"
+            for categorie in CATEGORIES
+        )
+        lignes.append(
+            f"| {article.materiau} | {categories} | "
+            f"{euros(article.ajustement_ttc)} € | **{euros(article.total_ttc)} €** |"
+        )
+    categories_totales = " | ".join(
+        f"**{euros(sum((article.total_categorie_ttc(categorie) for article in ARTICLES_DEVIS), ZERO))} €**"
+        for categorie in CATEGORIES
+    )
+    ajustement_total = sum(
+        (article.ajustement_ttc for article in ARTICLES_DEVIS),
+        ZERO,
+    )
+    lignes.append(
+        f"| **Total** | {categories_totales} | **{euros(ajustement_total)} €** | "
+        f"**{euros(TOTAL_TTC_DEVIS)} €** |"
+    )
+
+    lignes.extend([
+        "",
+        "L’ajustement réconcilie la somme des lignes recalculées avec les totaux "
+        "des articles du devis. Les éco-contributions sont comprises dans ces totaux.",
+        "",
+        "## Comparaison nesting / devis",
+        "",
+        "| Matériau | Plaques nesting | Plaques devis | Coupe nesting (m) | Coupe devis (m) | Chant nesting (m) | Placage devis (m) |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ])
     for resultat in resultats:
-        brut = f"{fmt(resultat['brut'][0])}×{fmt(resultat['brut'][1])}"
+        article = resultat["article"]
         if resultat.get("planches") is None:
-            lignes.append(
-                f"| {resultat['nom']} | {brut} | {resultat['pieces']} | "
-                f"{resultat['borne']} | Bloqué | — | — |"
-            )
+            plaques_nesting = "—"
+            decoupe_nesting = "—"
         else:
-            lignes.append(
-                f"| {resultat['nom']} | {brut} | {resultat['pieces']} | "
-                f"{resultat['borne']} | {len(resultat['planches'])} | "
-                f"{resultat['remplissage']:.1f}% | {resultat['cout']:.2f} € |"
-            )
+            plaques_nesting = str(len(resultat["planches"]))
+            decoupe_nesting = f"{resultat['decoupe_m']:.3f}"
+        lignes.append(
+            f"| {resultat['nom']} | {plaques_nesting} | {article.plaques} | "
+            f"{decoupe_nesting} | {article.decoupe_m:.3f} | "
+            f"{resultat['chant_m']:.3f} | {article.placage_m:.3f} |"
+        )
+
+    ecarts = [
+        resultat["nom"]
+        for resultat in resultats
+        if resultat.get("planches") is not None
+        and len(resultat["planches"]) != resultat["article"].plaques
+    ]
+    if ecarts:
+        lignes.extend([
+            "",
+            f"> **Attention** : le nesting et le devis diffèrent pour {', '.join(ecarts)}. "
+            "La facturation reste alignée sur le devis, mais la disposition fournisseur "
+            "doit être vérifiée avant commande.",
+        ])
 
     for resultat in resultats:
+        article = resultat["article"]
         lignes.extend(["", f"## {resultat['nom']}", ""])
         if resultat.get("planches") is None:
-            lignes.append(
-                f"Aucune découpe possible dans le format brut "
-                f"{fmt(resultat['brut'][0])}×{fmt(resultat['brut'][1])} mm :"
-            )
-            lignes.append("")
-            for piece in resultat["trop_grandes"]:
-                lignes.append(
-                    f"- `{piece.nom}` : {fmt(piece.longueur)}×{fmt(piece.largeur)} mm"
-                )
+            lignes.append("Aucune disposition valide n’a été trouvée avec le format actuel.")
             continue
-        lignes.append(
-            f"![Plan de découpe {resultat['nom']}]({resultat['nom']}.svg)"
-        )
-        lignes.append("")
+        lignes.extend([
+            f"![Plan de découpe {resultat['nom']}]({resultat['nom']}.svg)",
+            "",
+            f"- **Devis** : {euros(article.total_ttc)} € TTC, "
+            f"{accord(article.plaques, 'plaque facturée', 'plaques facturées')}.",
+            f"- **Nesting** : {accord(len(resultat['planches']), 'plaque', 'plaques')}, "
+            f"remplissage {resultat['remplissage']:.1f} %.",
+            f"- **Découpe** : {resultat['decoupe_m']:.3f} m théoriques ; "
+            f"{article.decoupe_m:.3f} m facturés.",
+            f"- **Chant** : {resultat['chant_m']:.3f} m théoriques ; "
+            f"{article.placage_m:.3f} m de placage facturés.",
+        ])
         surface_brute = resultat["brut"][0] * resultat["brut"][1] / 1_000_000
         for index, planche in enumerate(resultat["planches"], start=1):
             surface_planche = sum(p.w * p.h for p in planche.placed) / 1_000_000
+            decoupe_m = longueur_decoupe_mm(
+                [planche], resultat["brut"][0], resultat["brut"][1]
+            ) / 1000
             lignes.append(
                 f"- Planche {index} : "
                 f"{accord(len(planche.placed), 'pièce', 'pièces')}, "
-                f"{surface_planche / surface_brute * 100:.1f}% remplie."
+                f"{surface_planche / surface_brute * 100:.1f} % remplie, "
+                f"{decoupe_m:.3f} m de coupe théorique."
             )
-    lignes.append("")
+    lignes.extend([
+        "",
+        "## Total du devis",
+        "",
+        f"- HT : **{euros(TOTAL_HT_DEVIS)} €**",
+        f"- TVA 20 % : **{euros(TOTAL_TVA_DEVIS)} €**",
+        f"- **TTC : {euros(TOTAL_TTC_DEVIS)} €**",
+        "",
+        "Hors quincaillerie.",
+        "",
+    ])
     return "\n".join(lignes)
 
 
@@ -470,6 +629,7 @@ def main() -> None:
 
     for nom, (classe, couleur) in MATERIAUX.items():
         pieces = pieces_par_materiau[nom]
+        article = ARTICLES_PAR_MATERIAU[nom]
         brut = tuple(sorted(dimensions_brutes_mm(classe)))
         largeur, hauteur = brut
         surface_brute = brut[0] * brut[1] / 1_000_000
@@ -477,10 +637,12 @@ def main() -> None:
         borne = max(1, ceil(surface_utile / surface_brute - EPSILON))
         resultat = {
             "nom": nom,
+            "article": article,
             "brut": brut,
             "pieces": len(pieces),
             "borne": borne,
             "planches": None,
+            "chant_m": sum(piece.chant_mm for piece in pieces) / 1000,
         }
 
         planches = optimiser(pieces, largeur, hauteur)
@@ -493,24 +655,27 @@ def main() -> None:
                     or (piece.largeur <= largeur + EPSILON and piece.longueur <= hauteur + EPSILON)
                 )
             ]
-            print(
-                f"{nom}: BLOQUÉ "
-                f"({accord(len(resultat['trop_grandes']), 'pièce trop grande', 'pièces trop grandes')})"
-            )
+            print(f"{nom}: aucune disposition valide")
         else:
             valider(planches, pieces, largeur, hauteur)
-            svg, remplissage, cout = generer_svg(
-                nom, planches, largeur, hauteur, classe.prix_m2, couleur
+            svg, remplissage = generer_svg(
+                nom, planches, largeur, hauteur, couleur, article
             )
             (SORTIE / f"{nom}.svg").write_text(svg, encoding="utf-8")
-            resultat.update(planches=planches, remplissage=remplissage, cout=cout)
+            resultat.update(
+                planches=planches,
+                remplissage=remplissage,
+                decoupe_m=longueur_decoupe_mm(planches, largeur, hauteur) / 1000,
+            )
             print(
-                f"{nom}: {accord(len(planches), 'planche', 'planches')}, borne {borne}, "
-                f"remplissage {remplissage:.1f}%"
+                f"{nom}: nesting {accord(len(planches), 'plaque', 'plaques')} / "
+                f"devis {article.plaques}, total TTC {euros(article.total_ttc)} €"
             )
         resultats.append(resultat)
 
     (SORTIE / "README.md").write_text(generer_readme(resultats), encoding="utf-8")
+    (SORTIE / "devis.md").write_text(generer_devis_markdown(), encoding="utf-8")
+    print(f"Total devis : {euros(TOTAL_TTC_DEVIS)} € TTC")
     print(f"Fichiers générés dans {SORTIE}")
 
 
