@@ -343,8 +343,8 @@ class PlancheVert(Planche):
 class PlancheFond(Planche):
     epaisseur_cm = 0.3
     masse_par_cm2 = 825 * 0.003 / 1e4
-    longueur_defaut = 120
-    largeur_defaut = 60
+    longueur_defaut = 244
+    largeur_defaut = 122
     prix_m2 = 10.62
     couleur_defaut = Couleur.FOND
 
